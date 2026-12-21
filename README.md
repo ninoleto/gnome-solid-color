@@ -13,7 +13,7 @@ Set a solid desktop background or a two-color gradient on Ubuntu and other GNOME
 
 Tested on Ubuntu 26.04 LTS with GNOME on Wayland. This independent GTK 3 app uses GNOME desktop settings. Other desktop environments are unsupported.
 
-**[Download GNOME Solid Color 1.1.1 for Ubuntu (.deb)](https://github.com/ninoleto/gnome-solid-color/raw/main/downloads/v1.1.1/gnome-solid-color_1.1.1-1_all.deb)** · [SHA-256 checksums](downloads/v1.1.1/gnome-solid-color-1.1.1-SHA256SUMS.txt) · [Source ZIP](downloads/v1.1.1/gnome-solid-color-1.1.1-source.zip)
+**[Download GNOME Solid Color 1.1.1 for Ubuntu (.deb)](https://github.com/ninoleto/gnome-solid-color/releases/download/v1.1.1/gnome-solid-color_1.1.1-1_all.deb)** · [SHA-256 checksums](https://github.com/ninoleto/gnome-solid-color/releases/download/v1.1.1/gnome-solid-color-1.1.1-SHA256SUMS.txt) · [Source ZIP](https://github.com/ninoleto/gnome-solid-color/releases/download/v1.1.1/gnome-solid-color-1.1.1-source.zip)
 
 Save the installer in Downloads, close any older version and run
 
