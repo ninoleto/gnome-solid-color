@@ -2,6 +2,13 @@
 
 Set a solid desktop background or a two-color gradient on Ubuntu and other GNOME desktops. Pick a color, click **Apply**, and close the app. GNOME remembers the background across reboots. No tray icon, Shell extension or startup service is required.
 
+## Screenshots
+
+| Solid colors | Gradients |
+|:---:|:---:|
+| [![Solid colors in the dark theme](docs/screenshots/solid-dark.png)](docs/screenshots/solid-dark.png) | [![Gradient controls in the dark theme](docs/screenshots/gradients-dark.png)](docs/screenshots/gradients-dark.png) |
+| [![Solid colors in the light theme](docs/screenshots/solid-light.png)](docs/screenshots/solid-light.png) | [![Gradient controls in the light theme](docs/screenshots/gradients-light.png)](docs/screenshots/gradients-light.png) |
+
 ## Install on Ubuntu
 
 Tested on Ubuntu 26.04 LTS with GNOME on Wayland. This independent GTK 3 app uses GNOME desktop settings. Other desktop environments are unsupported.
