@@ -1,0 +1,2 @@
+e32d493171191cf9f04e39985aa9cb54cde8fd7c25cb24279ca57a7e1fe9398a  gnome-solid-color_1.1.1-1_all.deb
+9b3a39f1354805131333a7a3d42574e6b8fe2bec359b5585a838435343784abd  gnome-solid-color-1.1.1-source.zip
