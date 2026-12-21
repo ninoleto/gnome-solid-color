@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GNOME Solid Color
+GenericName=Desktop Background Color Picker
+Comment=Change your desktop background to a solid color or gradient, or restore your wallpaper
+Exec=gnome-solid-color
+Icon=io.github.ninoleto.GnomeSolidColor
+Terminal=false
+StartupNotify=true
+Categories=Settings;DesktopSettings;GTK;
+Keywords=Ubuntu;GNOME;Desktop;Background;Wallpaper;Solid;Color;Colour;Gradient;Change background color;Change background colour;Color picker;Black;Teal;HSV;

@@ -1,0 +1,686 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Standalone GNOME desktop background picker."""
+import colorsys
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+
+import cairo
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gtk, Gdk, Gio, GLib
+
+APP = 'GNOME Solid Color'
+VERSION = '1.1.1'
+MODES = ('solid','horizontal','vertical')
+PORTAL = 'org.freedesktop.portal.Desktop'
+REQUEST = 'org.freedesktop.portal.Request'
+PORTAL_PATH = '/org/freedesktop/portal/desktop'
+INSET = 11
+
+ID = 'io.github.ninoleto.GnomeSolidColor'
+# Keep the original settings location for existing swatches and wallpaper backups.
+STATE = Path(GLib.get_user_config_dir())/'desktop-background-color/settings.json'
+SCHEMA = 'org.gnome.desktop.background'
+KEYS = ('picture-uri', 'picture-uri-dark', 'picture-options', 'primary-color',
+        'secondary-color', 'color-shading-type', 'picture-opacity')
+BUILTIN = {'#000000':'Pure black', '#008080':'Windows 95 teal', '#252525':'Charcoal'}
+BASE = '/org/gnome/shell/extensions/ninoleto-background-color/'
+
+def normalize(text):
+    if isinstance(text, str) and re.fullmatch(r'#?[a-fA-F0-9]{6}', text.strip()):
+        return '#' + text.strip()[-6:].upper()
+
+def rgb(code):
+    return tuple(bytes.fromhex(code[1:]))
+
+def hexcode(hsv):
+    return '#' + bytes(round(v*255) for v in colorsys.hsv_to_rgb(*hsv)).hex().upper()
+
+def to_hsv(values, hue=0):
+    h,s,v = colorsys.rgb_to_hsv(*(i/255 for i in values))
+    return [h if s else hue,s,v]
+
+def legacy(key, fmt):
+    try:
+        raw = subprocess.check_output(['dconf','read',BASE+key], text=True,
+                                      stderr=subprocess.DEVNULL,timeout=2).strip()
+        if raw:
+            return GLib.Variant.parse(GLib.VariantType.new(fmt),raw,None,None).unpack()
+    except (OSError,ValueError,subprocess.SubprocessError,GLib.Error):
+        pass
+    return None
+
+class Background:
+    def __init__(self):
+        self.settings = Gio.Settings.new(SCHEMA)
+        self.settings.delay()
+        self.data = json.loads(STATE.read_text()) if STATE.exists() else {}
+        if not isinstance(self.data,dict) or not isinstance(self.data.get('colors',[]),list):
+            raise ValueError('Invalid saved swatches in '+str(STATE))
+        if not self.data.get('imported-v1'):
+            colors = self.data.get('colors',[]) + (legacy('swatches','as') or [])
+            self.data['colors'] = list(dict.fromkeys(normalize(c) for c in colors
+                                        if normalize(c) and normalize(c) not in BUILTIN))
+            try:
+                old = json.loads(legacy('wallpaper','s') or '{}')
+                if isinstance(old,dict) and old.get('picture-uri'):
+                    self.data.setdefault('wallpaper',old)
+            except ValueError:
+                pass
+            self.data['imported-v1'] = True
+            self.persist()
+        if not all(normalize(c) for c in self.data.get('colors',[])):
+            raise ValueError('Invalid swatch in '+str(STATE))
+        self.data.setdefault('colors',[])
+        gradients=self.data.setdefault('gradients',[])
+        if not isinstance(gradients,list) or any(
+                not isinstance(g,list) or len(g)!=3 or g[0] not in MODES[1:]
+                or not normalize(g[1]) or not normalize(g[2]) for g in gradients):
+            raise ValueError('Invalid gradient in '+str(STATE))
+        self.data['gradients']=[]
+        for mode,start,end in gradients:
+            item=[mode,normalize(start),normalize(end)]
+            if item not in self.data['gradients']:
+                self.data['gradients'].append(item)
+
+    def update_preset(self,item,add):
+        key='colors' if isinstance(item,str) else 'gradients'
+        items=self.data[key]
+        if (item in items)==add or (key=='colors' and item in BUILTIN):
+            return False
+        self.data[key]=items+[item] if add else [x for x in items if x!=item]
+        try:
+            self.persist()
+        except Exception:
+            self.data[key]=items
+            raise
+        return True
+
+    def persist(self):
+        STATE.parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=STATE.parent,delete=False) as f:
+            f.write(json.dumps(self.data,indent=2).encode())
+        os.replace(f.name,STATE)
+
+    def apply(self, color=None, second=None, mode='solid'):
+        s = self.settings
+        current = {k:s.get_value(k).unpack() for k in KEYS}
+        if color is not None:
+            if mode not in MODES:
+                raise ValueError('Unknown background style.')
+            second = color if mode == 'solid' else second
+            if not normalize(color) or not normalize(second):
+                raise ValueError('Enter six HEX digits.')
+            if current['picture-options'] != 'none' and any(current[k] for k in KEYS[:2]):
+                self.data['wallpaper'] = current
+                self.persist()
+            values = {'picture-options':'none', 'primary-color':color,
+                      'secondary-color':second, 'color-shading-type':mode}
+        elif self.data.get('wallpaper'):
+            values = self.data['wallpaper']
+        else:
+            values = {k:s.get_default_value(k).unpack() for k in KEYS}
+        try:
+            for k,v in values.items():
+                if k not in KEYS or not s.is_writable(k):
+                    raise ValueError('Setting unavailable: '+k)
+                if not s.set_value(k,GLib.Variant(s.get_value(k).get_type_string(),v)):
+                    raise ValueError('Cannot change '+k)
+            s.apply()
+            Gio.Settings.sync()
+        except Exception:
+            s.revert()
+            raise
+
+def paint(cr,color):
+    cr.set_source_rgb(*(v/255 for v in rgb(color)))
+    cr.paint()
+
+def preview(cr,w,h,mode,colors):
+    if mode=='solid':
+        paint(cr,colors[0])
+        return
+    ramp=cairo.LinearGradient(0,0,w if mode=='horizontal' else 0,h if mode=='vertical' else 0)
+    for i,c in enumerate(colors):
+        ramp.add_color_stop_rgb(i,*(v/255 for v in rgb(c)))
+    cr.set_source(ramp)
+    cr.paint()
+
+def geometry(kind,w,h):
+    side=max(1,min(w,h)-2*INSET)
+    if kind=='square':
+        return (w-side)//2,(h-side)//2,side,side
+    return 3,INSET,max(1,w-6),max(1,h-2*INSET)
+
+def pick_point(kind,w,h,x,y,hsv):
+    x0,y0,dx,dy=geometry(kind,w,h)
+    clamp=lambda v:max(0,min(1,v))
+    y=clamp((y-y0)/max(1,dy-1))
+    if kind=='square':
+        return [hsv[0],clamp((x-x0)/max(1,dx-1)),1-y]
+    return [1-y,*hsv[1:]]
+
+def gradient(cr,kind,w,h,hsv):
+    # Reserve room around the field for the full selection ring at every edge.
+    hue,s,v=hsv
+    x0,y0,dx,dy=geometry(kind,w,h)
+    cr.save()
+    cr.translate(x0,y0)
+    cr.save()
+    cr.rectangle(0,0,dx,dy)
+    cr.clip()
+    if kind=='square':
+        x=cairo.LinearGradient(.5,0,dx-.5,0)
+        x.add_color_stop_rgb(0,1,1,1)
+        x.add_color_stop_rgb(1,*colorsys.hsv_to_rgb(hue,1,1))
+        cr.set_source(x)
+        cr.paint()
+        y=cairo.LinearGradient(0,.5,0,dy-.5)
+        y.add_color_stop_rgba(0,0,0,0,0)
+        y.add_color_stop_rgba(1,0,0,0,1)
+    else:
+        y=cairo.LinearGradient(0,.5,0,dy-.5)
+        for i in range(7):
+            y.add_color_stop_rgb(i/6,*colorsys.hsv_to_rgb(1-i/6,1,1))
+    cr.set_source(y)
+    cr.paint()
+    cr.restore()
+    for width,t in [(4,0),(2,1)]:
+        cr.set_line_width(width)
+        cr.set_source_rgb(t,t,t)
+        if kind=='square':
+            cr.arc(.5+s*(dx-1),.5+(1-v)*(dy-1),7,0,math.tau)
+        else:
+            cr.rectangle(0,.5+(1-hue)*(dy-1)-2,dx,4)
+        cr.stroke()
+    cr.restore()
+
+def supported(desktop):
+    return bool(set(desktop.lower().split(':')) & {'gnome','gnome-classic','zorin'})
+
+def portal_hex(color):
+    if len(color)!=3 or not all(math.isfinite(v) and 0<=v<=1 for v in color):
+        raise ValueError('Invalid color returned by the desktop.')
+    return '#' + bytes(int(v*255+0.5) for v in color).hex().upper()
+
+class ScreenPick:
+    """One asynchronous color request. No screen capture or background polling."""
+    def __init__(self,finished):
+        self.finished=finished
+        self.subscription=0
+        self.timer=0
+        self.bus=Gio.bus_get_sync(Gio.BusType.SESSION,None)
+        sender=self.bus.get_unique_name()[1:].replace('.','_')
+        self.token='dbc_'+uuid.uuid4().hex
+        self.path=f'{PORTAL_PATH}/request/{sender}/{self.token}'
+
+    def start(self):
+        self.listen()
+        self.timer=GLib.timeout_add_seconds(90,self.expired)
+        args=GLib.Variant('(sa{sv})',('',{'handle_token':GLib.Variant('s',self.token)}))
+        self.bus.call(PORTAL,PORTAL_PATH,'org.freedesktop.portal.Screenshot','PickColor',
+                      args,GLib.VariantType.new('(o)'),Gio.DBusCallFlags.NONE,15000,None,self.sent)
+
+    def listen(self):
+        self.subscription=self.bus.signal_subscribe(PORTAL,REQUEST,'Response',self.path,
+            None,Gio.DBusSignalFlags.NONE,self.response)
+
+    def sent(self,bus,result,*_):
+        if not self.finished: return
+        try:
+            path=bus.call_finish(result).unpack()[0]
+            if path!=self.path:
+                bus.signal_unsubscribe(self.subscription)
+                self.path=path
+                self.listen()
+        except GLib.Error:
+            self.finish(None,'Screen color picking is unavailable in this session.')
+
+    def response(self,bus,sender,path,iface,signal,params,*_):
+        if not self.finished or path!=self.path: return
+        code,values=params.unpack()
+        if code:
+            self.finish(None,'Selection cancelled.' if code==1 else 'The desktop could not pick a color.')
+            return
+        try:
+            color=portal_hex(values['color'])
+        except (ValueError,TypeError,KeyError):
+            self.finish(None,'The desktop returned an invalid color.')
+            return
+        self.finish(color,'Screen color selected. Click Apply to change the desktop.')
+
+    def expired(self):
+        self.timer=0
+        self.cancel()
+        return False
+
+    def cancel(self):
+        if self.finished:
+            self.bus.call(PORTAL,self.path,REQUEST,'Close',None,None,
+                          Gio.DBusCallFlags.NONE,1500,None,None)
+            self.finish(None,'Selection cancelled.')
+
+    def finish(self,color,message):
+        if self.timer: GLib.source_remove(self.timer)
+        if self.subscription: self.bus.signal_unsubscribe(self.subscription)
+        self.subscription=self.timer=0
+        callback,self.finished=self.finished,None
+        if callback: callback(color,message)
+
+def area(width,height,draw):
+    a=Gtk.DrawingArea()
+    a.set_size_request(width,height)
+    def redraw(widget,cr):
+        draw(cr,widget.get_allocated_width(),widget.get_allocated_height())
+        return False
+    a.connect('draw',redraw)
+    return a
+
+def label(text):
+    return Gtk.Label(label=text,xalign=0)
+
+def button(text,callback):
+    obj=Gtk.Button(label=text)
+    obj.connect('clicked',lambda b:callback())
+    return obj
+
+def box(vertical=False,spacing=10):
+    return Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL,
+                   spacing=spacing)
+
+class Picker(Gtk.ApplicationWindow):
+    def __init__(self,app):
+        super().__init__(application=app,title=APP)
+        self.set_icon_name(ID)
+        self.set_border_width(16)
+        self.bg=Background()
+        self.busy=False
+        self._closed=False
+        self.request=None
+        self.connect('destroy',self.closing)
+        self.oldmode,self.old=self.read_background()
+        self.colors=list(self.old)
+        self.index=0
+        self.hsv=to_hsv(rgb(self.colors[0]))
+        root=box(True,10)
+        self.add(root)
+        toolbar=box()
+        root.add(toolbar)
+        self.solid_colors=[self.old[0]]*2
+        self.gradient_colors=list(self.old)
+        self.colors=self.solid_colors if self.oldmode=='solid' else self.gradient_colors
+        self.tabs=Gtk.Stack()
+        self.tabs.set_homogeneous(True)
+        self.tabs.set_transition_type(Gtk.StackTransitionType.NONE)
+        solid_page=label('Choose a swatch or mix a color below.')
+        gradient_page=box()
+        self.direction=Gtk.ComboBoxText()
+        self.direction.append('horizontal','Horizontal')
+        self.direction.append('vertical','Vertical')
+        self.direction.set_active_id('vertical' if self.oldmode=='vertical' else 'horizontal')
+        gradient_page.add(self.direction)
+        self.ends=[]
+        for i,title in enumerate(('Start','End')):
+            radio=Gtk.RadioButton.new_from_widget(self.ends[0] if i else None)
+            row=box(False,6)
+            chip=area(32,20,lambda cr,w,h,n=i:paint(cr,self.gradient_colors[n]))
+            row.add(chip)
+            row.add(label(title))
+            radio.add(row)
+            radio.get_accessible().set_name(title+' color')
+            gradient_page.add(radio)
+            self.ends.append(radio)
+        self.ends[0].set_active(True)
+        self.endpoint=button('Save selected color',lambda:self.edit(True,True))
+        gradient_page.pack_end(self.endpoint,False,False,0)
+        self.tabs.add_titled(solid_page,'solid','Solid colors')
+        self.tabs.add_titled(gradient_page,'gradient','Gradients')
+        self.tabs.show_all()
+        self.tabs.set_visible_child_name('solid' if self.oldmode=='solid' else 'gradient')
+        switcher=Gtk.StackSwitcher()
+        switcher.set_stack(self.tabs)
+        toolbar.add(switcher)
+        root.add(self.tabs)
+        self.dropper=button('Pick from screen',self.pick_screen)
+        toolbar.pack_end(button('About',self.about),False,False,0)
+        toolbar.pack_end(self.dropper,False,False,0)
+        main=box(False,6)
+        root.pack_start(main,True,True,0)
+        self.areas=[]
+        for kind,width in [('square',334),('hue',36)]:
+            surface=area(width,334,lambda cr,w,h,k=kind:gradient(cr,k,w,h,self.hsv))
+            surface.set_valign(Gtk.Align.CENTER)
+            surface.set_tooltip_text('Hue' if kind=='hue' else 'Saturation across, brightness up')
+            surface.add_events(Gdk.EventMask.BUTTON_PRESS_MASK|Gdk.EventMask.BUTTON1_MOTION_MASK)
+            surface.connect('button-press-event',self.drag,kind)
+            surface.connect('motion-notify-event',self.drag,kind)
+            surface.connect('realize',lambda a:a.get_window().set_cursor(
+                Gdk.Cursor.new_from_name(a.get_display(),'crosshair')))
+            main.pack_start(surface,False,False,0)
+            self.areas.append(surface)
+        controls=box(True,14)
+        controls.set_valign(Gtk.Align.CENTER)
+        controls.set_size_request(-1,334)
+        main.pack_start(controls,True,True,6)
+        previews=box()
+        previews.set_homogeneous(True)
+        controls.pack_start(previews,True,True,0)
+        for title,getter in [('Selected',lambda:(self.current_mode(),self.colors)),
+                             ('Current desktop',lambda:(self.oldmode,self.old))]:
+            section=box(True,4)
+            section.add(label(title))
+            view=area(100,58,lambda cr,w,h,fn=getter:preview(cr,w,h,*fn()))
+            if title=='Current desktop':
+                self.desktop_view=view
+                self.desktop_stack=Gtk.Stack()
+                self.desktop_stack.add_named(view,'color')
+                self.desktop_stack.add_named(Gtk.Label(label='Wallpaper'),'image')
+                self.desktop_stack.show_all()
+                self.desktop_button=Gtk.Button()
+                self.desktop_button.add(self.desktop_stack)
+                self.desktop_button.get_accessible().set_name('Load current desktop color or gradient')
+                self.desktop_button.connect('clicked',lambda *_:self.load_desktop())
+                css=Gtk.CssProvider()
+                css.load_from_data(b'button {padding: 0; border-width: 0; border-radius: 0;}')
+                self.desktop_button.get_style_context().add_provider(css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+                section.pack_start(self.desktop_button,True,True,0)
+            else:
+                section.pack_start(view,True,True,0)
+            self.areas.append(view)
+            previews.pack_start(section,True,True,0)
+        grid=Gtk.Grid(column_spacing=8,row_spacing=8)
+        controls.add(grid)
+        self.spins=[]
+        for i,name in enumerate('HSVRGB'):
+            col=0 if i<3 else 2
+            field=Gtk.SpinButton.new_with_range(0,[360,100,100,255,255,255][i],1)
+            field.set_numeric(True)
+            field.set_width_chars(3)
+            field.set_tooltip_text(['Hue in degrees','Saturation %','Brightness %','Red','Green','Blue'][i])
+            field.connect('value-changed',self.number,i)
+            grid.attach(label(name),col,i%3,1,1)
+            grid.attach(field,col+1,i%3,1,1)
+            self.spins.append(field)
+        line=box()
+        line.add(label('HEX'))
+        self.entry=Gtk.Entry(width_chars=9,max_length=7)
+        self.entry.connect('changed',self.typed)
+        line.pack_start(self.entry,True,True,0)
+        self.copybtn=button('Copy',self.copy_color)
+        line.add(self.copybtn)
+        controls.add(line)
+        self.heading=label('Swatches')
+        root.add(self.heading)
+        scroll=Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.NEVER)
+        scroll.set_size_request(200,58)
+        self.palette=box()
+        scroll.add(self.palette)
+        root.add(scroll)
+        self.saved_panel=box(True,4)
+        self.saved_panel.add(label('Saved gradients'))
+        grad_scroll=Gtk.ScrolledWindow()
+        grad_scroll.set_policy(Gtk.PolicyType.AUTOMATIC,Gtk.PolicyType.NEVER)
+        grad_scroll.set_size_request(200,58)
+        self.grad_palette=box()
+        grad_scroll.add(self.grad_palette)
+        self.saved_panel.add(grad_scroll)
+        root.add(self.saved_panel)
+        self.saved_panel.show_all()
+        self.saved_panel.set_no_show_all(True)
+        self.status=label('')
+        self.status.set_line_wrap(True)
+        self.status.set_max_width_chars(72)
+        root.add(self.status)
+        actions=box()
+        actions.set_homogeneous(True)
+        root.add(actions)
+        self.savebtn=button('Save swatch',lambda:self.edit(True))
+        self.removebtn=button('Remove',lambda:self.edit(False))
+        self.restore=button('Restore wallpaper',lambda:self.apply(True))
+        self.applybtn=button('Apply color',lambda:self.apply(False))
+        self.applybtn.get_style_context().add_class('suggested-action')
+        for b in [self.savebtn,self.removebtn,self.restore,self.applybtn]:
+            b.set_size_request(155,-1)
+            actions.pack_start(b,True,True,0)
+        self.tabs.connect('notify::visible-child',self.switch)
+        self.direction.connect('changed',self.switch)
+        for end in self.ends:
+            end.connect('toggled',lambda radio:self.switch() if radio.get_active() else None)
+        self.desktop_watch=self.bg.settings.connect('changed',self.refresh_desktop)
+        self.refresh_desktop()
+        self.rebuild()
+        self.sync()
+        if self.restore.get_sensitive() and not self.bg.data.get('wallpaper'):
+            self.status.set_text('No saved wallpaper yet. Restore uses the desktop default.')
+
+    def read_background(self):
+        s=self.bg.settings
+        mode=s.get_string('color-shading-type')
+        return mode,[normalize(s.get_string(k+'-color')) or '#000000' for k in ('primary','secondary')]
+
+    def current_mode(self):
+        return 'solid' if self.tabs.get_visible_child_name()=='solid' else self.direction.get_active_id()
+
+    def switch(self,*_):
+        if self.busy: return
+        solid=self.current_mode()=='solid'
+        self.colors=self.solid_colors if solid else self.gradient_colors
+        self.index=0 if solid or self.ends[0].get_active() else 1
+        self.select(self.colors[self.index])
+
+    def refresh_desktop(self,*_):
+        self.oldmode,self.old=self.read_background()
+        s=self.bg.settings
+        image=(s.get_string('picture-options')!='none' and
+               any(s.get_string(key) for key in KEYS[:2]))
+        self.desktop_stack.set_visible_child_name('image' if image else 'color')
+        self.desktop_button.set_sensitive(not image)
+        self.desktop_button.set_tooltip_text('A wallpaper is active.' if image else
+            'Click to load the current desktop color or gradient into the picker.')
+        self.desktop_view.queue_draw()
+        self.restore.set_sensitive(s.get_string('picture-options')=='none')
+        return not image
+
+    def load_desktop(self):
+        if not self.refresh_desktop(): return
+        self.revert()
+        self.status.set_text('Current desktop loaded into the picker.')
+
+    def revert(self):
+        if self.oldmode!='solid':
+            self.load_gradient([self.oldmode,*self.old])
+            return
+        self.busy=True
+        self.solid_colors[:]=self.old
+        self.tabs.set_visible_child_name('solid')
+        self.busy=False
+        self.switch()
+
+    def about(self):
+        dialog=Gtk.AboutDialog(transient_for=self,modal=True,program_name=APP,
+            version=VERSION,authors=['Nino Milin (ninoleto) https://github.com/ninoleto'],
+            license_type=Gtk.License.GPL_3_0,logo_icon_name=ID,
+            website='https://ko-fi.com/ninoleto',website_label='Support ninoleto on Ko-fi',
+            comments='Solid colors and gradients for the GNOME desktop.')
+        dialog.run()
+        dialog.destroy()
+
+    def closing(self,*_):
+        self._closed=True
+        if hasattr(self,"desktop_watch"): self.bg.settings.disconnect(self.desktop_watch)
+        if self.request: self.request.cancel()
+
+    def pick_screen(self):
+        if self.request:
+            self.request.cancel()
+            return
+        self.status.set_text('Select a pixel on screen or press Escape.')
+        self.dropper.set_label('Cancel pick')
+        try:
+            self.request=ScreenPick(self.picked)
+            self.request.start()
+        except (GLib.Error,TypeError):
+            if self.request: self.request.finish(None,'Screen color picking unavailable.')
+            else: self.picked(None,'Screen color picking unavailable.')
+
+    def picked(self,color,message):
+        self.request=None
+        if self._closed: return
+        self.dropper.set_label('Pick from screen')
+        if color: self.select(color)
+        self.status.set_text(message)
+
+    def copy_color(self):
+        cb=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        cb.set_text(hexcode(self.hsv),-1)
+        cb.store()
+
+    def drag(self,widget,event,kind):
+        if event.type==Gdk.EventType.MOTION_NOTIFY and not (event.state & Gdk.ModifierType.BUTTON1_MASK): return False
+        if event.type==Gdk.EventType.BUTTON_PRESS and event.button!=1: return False
+        self.hsv=pick_point(kind,widget.get_allocated_width(),widget.get_allocated_height(),
+                            event.x,event.y,self.hsv)
+        self.sync()
+        return True
+
+    def select(self,color,typing=False):
+        self.hsv=to_hsv(rgb(color),self.hsv[0])
+        self.sync(typing)
+
+    def typed(self,entry):
+        if self.busy: return
+        c=normalize(entry.get_text())
+        if c: self.select(c,True)
+        else:
+            for b in [self.applybtn,self.savebtn,self.removebtn,self.copybtn,self.endpoint]: b.set_sensitive(False)
+            self.status.set_text('Enter six HEX digits, for example #008080.')
+
+    def number(self,spin,i):
+        if self.busy: return
+        n=spin.get_value_as_int()
+        if i<3: self.hsv[i]=n/(360 if i==0 else 100)
+        else:
+            values=list(rgb(hexcode(self.hsv)))
+            values[i-3]=n
+            self.hsv=to_hsv(values,self.hsv[0])
+        self.sync()
+
+    def sync(self,typing=False):
+        self.busy=True
+        c=hexcode(self.hsv)
+        self.colors[self.index]=c
+        self.copybtn.set_sensitive(True)
+        self.applybtn.set_label('Apply color' if self.current_mode()=='solid' else 'Apply gradient')
+        if not typing: self.entry.set_text(c)
+        h,s,v=self.hsv
+        for spin,n in zip(self.spins,[h*360,s*100,v*100,*rgb(c)]): spin.set_value(round(n))
+        for a in self.areas: a.queue_draw()
+        item=self.preset()
+        solid=isinstance(item,str)
+        saved=item in self.bg.data['colors' if solid else 'gradients']
+        self.heading.set_text('Swatches' if solid else 'Choose a swatch for '+('Start' if self.index==0 else 'End'))
+        for end in self.ends: end.queue_draw()
+        self.endpoint.set_sensitive(c not in BUILTIN and c not in self.bg.data['colors'])
+        self.savebtn.set_label('Save swatch' if solid else 'Save gradient')
+        self.savebtn.set_sensitive(not saved and (not solid or c not in BUILTIN))
+        self.removebtn.set_label('Remove' if solid else 'Remove gradient')
+        self.removebtn.set_sensitive(saved)
+        self.applybtn.set_sensitive(True)
+        self.restore.set_sensitive(self.bg.settings.get_string('picture-options')=='none')
+        self.status.set_text('Preview only. Choose Apply to change the desktop.')
+        self.busy=False
+
+    def rebuild(self):
+        for child in self.palette.get_children(): child.destroy()
+        for color in [*BUILTIN,*self.bg.data['colors']]:
+            b=Gtk.Button()
+            b.add(area(32,28,lambda cr,w,h,c=color:paint(cr,c)))
+            b.set_tooltip_text(BUILTIN.get(color,'Custom')+'  '+color)
+            b.connect('clicked',lambda _,c=color:self.load_swatch(c))
+            self.palette.add(b)
+        for child in self.grad_palette.get_children(): child.destroy()
+        for item in self.bg.data['gradients']:
+            mode,start,end=item
+            b=Gtk.Button()
+            b.add(area(48,28,lambda cr,w,h,g=item:preview(cr,w,h,g[0],g[1:])))
+            b.set_tooltip_text(f'{mode.title()} gradient  {start} → {end}')
+            b.connect('clicked',lambda _,g=item:self.load_gradient(g))
+            self.grad_palette.add(b)
+        if not self.bg.data['gradients']:
+            self.grad_palette.add(label('Save a gradient to see it here.'))
+        self.grad_palette.show_all()
+        self.palette.show_all()
+
+    def preset(self):
+        mode=self.current_mode()
+        return self.colors[0] if mode=='solid' else [mode,*self.colors]
+
+    def load_swatch(self,color):
+        self.select(color)
+
+    def load_gradient(self,item):
+        self.busy=True
+        self.gradient_colors[:]=item[1:]
+        self.direction.set_active_id(item[0])
+        self.ends[0].set_active(True)
+        self.tabs.set_visible_child_name('gradient')
+        self.busy=False
+        self.switch()
+
+    def edit(self,add,endpoint=False):
+        item=self.colors[self.index] if endpoint else self.preset()
+        try:
+            if not self.bg.update_preset(item,add): return
+            self.rebuild()
+            self.sync()
+            name='Swatch' if isinstance(item,str) else 'Gradient'
+            self.status.set_text(name+(' saved.' if add else ' removed.'))
+        except Exception as error:
+            self.status.set_text(str(error))
+
+    def apply(self,restore):
+        try:
+            mode=self.current_mode()
+            self.bg.apply(None if restore else self.colors[0],self.colors[1],mode)
+            self.refresh_desktop()
+            if restore: self.revert()
+            else: self.sync()
+            summary=self.old[0] if mode=='solid' else ' → '.join(self.old)
+            self.status.set_text('Wallpaper restored.' if restore else 'Applied '+summary)
+        except Exception as error:
+            self.status.set_text(str(error))
+
+def activate(app):
+    try:
+        if not supported(os.environ.get('XDG_CURRENT_DESKTOP','')):
+            raise ValueError('Open this app in a GNOME desktop session. Your current desktop is unchanged.')
+        source=Gio.SettingsSchemaSource.get_default()
+        schema=source.lookup(SCHEMA,True) if source else None
+        if not schema or not all(schema.has_key(k) for k in KEYS):
+            raise ValueError('This desktop lacks the required GNOME background settings.')
+        window=app.get_active_window() or Picker(app)
+        window.show_all()
+        window.present()
+    except Exception as error:
+        dialog=Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,buttons=Gtk.ButtonsType.CLOSE,
+                                 text=APP)
+        dialog.format_secondary_text(str(error))
+        dialog.run()
+        dialog.destroy()
+
+if __name__=='__main__':
+    GLib.set_application_name(APP)
+    GLib.set_prgname('gnome-solid-color')
+    app=Gtk.Application(application_id=ID)
+    app.connect('activate',activate)
+    sys.exit(app.run(sys.argv))
